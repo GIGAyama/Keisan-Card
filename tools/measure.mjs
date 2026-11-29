@@ -7,6 +7,7 @@
  *    1. コントラスト     … 全画面を歩いて、比 4.5（大きな文字は 3.0）未満を数える
  *    2. タップ領域       … ::after ぶんも入れて 44px 未満を数える
  *    3. 横スクロール     … 320px 幅で はみ出していないか
+ *       （1〜3 は 艦隊共通の scanPage。.claude/skills/giga-measure/scripts/inpage.mjs）
  *    4. CSP 違反・JS エラー
  *    5. Service Worker   … 登録されているか／初回に勝手にリロードしないか／
  *                          押すまで切りかわらないか／他アプリのキャッシュを消さないか
@@ -25,6 +26,7 @@ import { readFile } from 'node:fs/promises';
 import { existsSync, writeSync } from 'node:fs';
 import { join, dirname, extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanPage } from '../.claude/skills/giga-measure/scripts/inpage.mjs';
 
 // 既定は このリポジトリ。--root=… を付けると 別の場所を測れる。
 //   「改修前は壊れていた」と書くなら、その commit を実際に取り出して
@@ -99,115 +101,18 @@ function serve() {
   return server;
 }
 
-/* --- ブラウザの中で走らせる測定コード ------------------------------- */
+/* --- ブラウザの中で走らせる測定 -------------------------------------
+ *  コントラスト・タップ領域・横へのはみ出しは、艦隊共通の scanPage
+ *  （.claude/skills/giga-measure/scripts/inpage.mjs）で測る。
+ *  以前は ここに手書きの測定コードがあり、キャンバスで読んだ色を
+ *  「アルファで割って」いた。getImageData の値は もう割られているので
+ *  2 度割りになり、半透明の地が 実際より明るく出て、比が 実際より高く
+ *  （合格に見えるように）出る。グラデーションの地も 灰色 1 色と みなしていた。
+ *  同じ測り方を 10 本が べつべつに持つと、直しが どれか 1 本にしか届かない。
+ *  ⚠️ inpage.mjs は 正本の写し。直すときは 正本（GIGAyama.github.io/standards/skills/）を直す。 */
 
-// コントラスト。
-//   ⚠️ 色を文字列から数字で拾ってはいけない。Tailwind v4 は oklch() を返し、
-//     素朴な取り出しだと どの要素も「ほぼ真っ黒」と判定されて比が 1.0 付近になる。
-//     1px 実際に塗って getImageData で読むのが いちばん確実（§7-2）。
-const CONTRAST_FN = `(() => {
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = 1;
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
-  const parse = (s) => {
-    ctx.clearRect(0, 0, 1, 1);
-    ctx.fillStyle = '#000';
-    ctx.fillStyle = s;
-    ctx.fillRect(0, 0, 1, 1);
-    const d = ctx.getImageData(0, 0, 1, 1).data;
-    const a = d[3] / 255;
-    return a === 0 ? [0, 0, 0, 0] : [d[0] / a, d[1] / a, d[2] / a, a];
-  };
-  const lum = (c) => {
-    const s = c.slice(0, 3).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
-    return 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
-  };
-  const mix = (fg, bg) => fg.slice(0, 3).map((v, i) => v * fg[3] + bg[i] * (1 - fg[3]));
-  const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); const hi = Math.max(l1, l2), lo = Math.min(l1, l2); return (hi + 0.05) / (lo + 0.05); };
-
-  // 背景色をさかのぼって求める。
-  //   グラデーション背景は backgroundColor が透明になるので、
-  //   backgroundImage も見ないと「白の上の白（比 1.0）」という誤報になる。
-  const bgOf = (el) => {
-    let cur = el, acc = null;
-    while (cur) {
-      const cs = getComputedStyle(cur);
-      if (cs.backgroundImage && cs.backgroundImage !== 'none') return { c: [128,128,128,1], gradient: true };
-      const c = parse(cs.backgroundColor);
-      if (c[3] > 0) {
-        acc = acc ? mix(acc, c).concat(1) : c;
-        if (c[3] >= 1) return { c: acc, gradient: false };
-      }
-      cur = cur.parentElement;
-    }
-    return { c: acc && acc[3] >= 1 ? acc : [255, 255, 255, 1], gradient: false };
-  };
-
-  const EMOJI = /[\\u{1F000}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\u{FE0F}]/u;
-  const out = [];
-  document.querySelectorAll('*').forEach((el) => {
-    const text = Array.from(el.childNodes)
-      .filter((n) => n.nodeType === 3)
-      .map((n) => n.textContent.trim())
-      .join('')
-      .trim();
-    if (!text) return;
-    // 絵文字はフォント自身の色で描かれ CSS の color が効かない → 除外
-    if (EMOJI.test(text)) return;
-    const cs = getComputedStyle(el);
-    if (cs.visibility === 'hidden' || cs.display === 'none' || +cs.opacity === 0) return;
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return;
-    // 使用不可の状態は WCAG の対象外
-    if (el.closest('[disabled],[aria-disabled="true"]')) return;
-
-    const fg = parse(cs.color);
-    const bg = bgOf(el);
-    const size = parseFloat(cs.fontSize);
-    const weight = parseInt(cs.fontWeight, 10) || 400;
-    const large = size >= 24 || (size >= 18.66 && weight >= 700);
-    const need = large ? 3.0 : 4.5;
-    const got = ratio(mix(fg, bg.c), bg.c);
-    if (got + 0.005 < need) {
-      out.push({
-        text: text.slice(0, 28), tag: el.tagName.toLowerCase(),
-        cls: (el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className || '').toString().slice(0, 70),
-        color: cs.color, bg: cs.backgroundColor, size, weight,
-        need, got: +got.toFixed(2), gradient: bg.gradient,
-      });
-    }
-  });
-  return out;
-})()`;
-
-// タップ領域。疑似要素 ::after ぶんも入れて実測する（§2-9）
-const TAP_FN = `(() => {
-  const out = [];
-  document.querySelectorAll('a[href], button, input, select, [role="button"]').forEach((el) => {
-    const cs = getComputedStyle(el);
-    if (cs.visibility === 'hidden' || cs.display === 'none' || +cs.opacity === 0) return;
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return;
-    let w = r.width, h = r.height;
-    for (const pe of ['::after', '::before']) {
-      const p = getComputedStyle(el, pe);
-      if (p.content === 'none') continue;
-      const pw = parseFloat(p.width), ph = parseFloat(p.height);
-      const mw = parseFloat(p.minWidth), mh = parseFloat(p.minHeight);
-      if (Number.isFinite(pw)) w = Math.max(w, Math.max(pw, Number.isFinite(mw) ? mw : 0));
-      if (Number.isFinite(ph)) h = Math.max(h, Math.max(ph, Number.isFinite(mh) ? mh : 0));
-    }
-    if (w + 0.5 < 44 || h + 0.5 < 44) {
-      out.push({
-        tag: el.tagName.toLowerCase(),
-        text: (el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 24),
-        cls: (el.className || '').toString().slice(0, 60),
-        w: +w.toFixed(1), h: +h.toFixed(1),
-      });
-    }
-  });
-  return out;
-})()`;
+// §2-9 の 44px。quality.config.json に measure.tapMinPx が無いので、これまでの値のまま。
+const TAP_MIN_PX = 44;
 
 /* --- ここから本体 ---------------------------------------------------- */
 const server = serve();
@@ -299,14 +204,26 @@ for (const vp of VIEWPORTS) {
     }
     await page.waitForTimeout(250);
 
-    for (const c of await page.evaluate(CONTRAST_FN)) note(problems.contrast, 'c', { ...c, where: step.name });
-    for (const t of await page.evaluate(TAP_FN)) note(problems.tap, 't', { ...t, where: `${vp.name} / ${step.name}` });
+    // 共通の scanPage の結果を、これまでの報告の形へ写す（返ってくるのは基準を割ったものだけ）
+    const r = await page.evaluate(scanPage, { tapMinPx: TAP_MIN_PX });
+    for (const c of r.contrast) {
+      note(problems.contrast, 'c', {
+        text: c.text, selector: c.selector, color: c.color, bg: c.background,
+        size: c.fontSizePx, bold: c.bold, need: c.required, got: c.ratio, where: step.name,
+      });
+    }
+    for (const t of r.taps) {
+      note(problems.tap, 't', { text: t.label, selector: t.selector, w: t.width, h: t.height, where: `${vp.name} / ${step.name}` });
+    }
 
-    const over = await page.evaluate(
-      () => document.documentElement.scrollWidth - document.documentElement.clientWidth
-    );
-    if (over > 0) note(problems.overflow, 'o', { where: `${vp.name} / ${step.name}`, over });
-    step_log(`   ✓ ${vp.name} / ${step.name}`);
+    const over = r.overflow.scrollWidth - r.overflow.clientWidth;
+    if (over > 0) {
+      note(problems.overflow, 'o', {
+        where: `${vp.name} / ${step.name}`, over, offenders: r.overflow.offenders.map((o) => o.selector),
+      });
+    }
+    // 何も見ていないのに 0 件、を見分けるため、確かめた数も出す
+    step_log(`   ✓ ${vp.name} / ${step.name}（文字 ${r.checked.texts}・押せるもの ${r.checked.taps}）`);
     await page.close();
   }
   await context.close();
@@ -459,10 +376,12 @@ const show = (title, list, fmt) => {
   list.forEach((x) => console.log('   ' + fmt(x)));
 };
 show('コントラスト基準未満', problems.contrast, (x) =>
-  `比 ${x.got}（必要 ${x.need}） ${x.size}px/${x.weight} 「${x.text}」 ${x.color} on ${x.bg}  [${x.where}] ${x.cls}`
+  `比 ${x.got}（必要 ${x.need}） ${x.size}px${x.bold ? '・太字' : ''} 「${x.text}」 ${x.color} on ${x.bg}  [${x.where}] ${x.selector}`
 );
-show('タップ領域 44px 未満', problems.tap, (x) => `${x.w}×${x.h} <${x.tag}> 「${x.text}」 [${x.where}]`);
-show('横スクロール', problems.overflow, (x) => `${x.where} で ${x.over}px はみ出し`);
+show('タップ領域 44px 未満', problems.tap, (x) => `${x.w}×${x.h} 「${x.text}」 [${x.where}] ${x.selector}`);
+show('横スクロール', problems.overflow, (x) =>
+  `${x.where} で ${x.over}px はみ出し${x.offenders.length ? `（${x.offenders.join(' / ')}）` : ''}`
+);
 show('CSP 違反', problems.csp, (x) => x.text);
 show('JS エラー', problems.jsError, (x) => x.text);
 show('PWA', problems.pwa, (x) => `${x.項目}：${x.実測}`);
